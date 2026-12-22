@@ -28,7 +28,7 @@ python jiemian/realtime_reconstruction.py --config config/recon/shenxiang.yaml
 根目录由配置中的 `paths.data_root_path` 和 `paths.save_dir` 确定：已有的 `shengxiang`、`shenxiang`、`realsense` 或 `realsense_d455` 目录段替换为当前相机目录（盛相为 `shengxiang`，D455 为 `realsense`），保留后面的子目录；自定义路径没有这些目录段时，在末尾追加当前相机目录。停止后切换相机再开始即使用对应目录，历史会话保留原位置。状态栏的“输出”和 `session.json` 中的 `raw_dir`、`output_dir` 记录实际路径。相机 SDK 运行在独立子进程中，避免设备退出时的底层崩溃影响界面。
 
 如果近处缺少深度，可在界面把 3D 曝光强度调低（允许 0.1–100，默认 100），停止后重新开始拍摄。状态栏会显示 SDK 原始最近深度、SDK mask 判定有效的最近深度，以及低于软件下限的像素数。每次拍摄还会保存未经软件过滤的 `sdk_depth_mm/frame_XXXX.npy` 和 `sdk_mask/frame_XXXX.png`，便于区分相机无深度、SDK mask 无效和软件范围过滤；这两项与显示图像使用同一帧，但保持 SDK 原始分辨率。每次点击“拍摄一帧”都会先保存原始 RGB-D，再进行前景检查和重建。无论 YOLO 是否检测到目标、ArUco 位姿是否解算成功，原始数据均保存在本次会话的 `raw_dir`：彩色图为 `rgb/frame_XXXX.png`（无彩色流时保存 `gray/frame_XXXX.png`），未经过前景分割及软件深度范围过滤的完整深度为 `depth_full/frame_XXXX.png`（uint16，单位毫米）；浮点精度的完整对齐深度仍保存在 `aligned_depth_mm/frame_XXXX.npy`（相机提供时）。`depth/` 保留供重建使用的前景深度。 结果目录 `output_dir`（`session.json` 所在目录）也会同步保存 `gray/frame_XXXX.png`、`depth_full/frame_XXXX.png`，有彩色流时还会保存 `rgb/frame_XXXX.png`；这些图像不依赖识别或重建成功。没有有效前景深度或重建异常时仍计为已拍摄帧、记录到 `captures.jsonl`，界面显示已保存原因，后续帧使用新编号，避免覆盖。
-# RealSense D455 实时重建（FoundationStereo + ArUco）
+# RealSense D455 实时重建（原生深度或双目推理 + ArUco）
 
 在仓库根目录运行：
 
@@ -37,9 +37,20 @@ conda activate shenxiang
 python jiemian/realtime_reconstruction.py --camera-type realsense_d455
 ```
 
-也可以在原重建界面的“相机类型”中选择 RealSense D455，停止后点击“开始”生效。设备序号按 D455 序列号排序，从 0 开始。D455 需要 `pyrealsense2` 及仓库 FoundationStereo 所需的 PyTorch、OmegaConf 等依赖，建议使用 CUDA GPU。默认权重是 `jiegouguang/weights/FoundationStereo/23-51-11/model_best_bp2.pth`，同目录必须有 `cfg.yaml`；可通过 `--checkpoint` 或界面指定，`--valid-iters` 设置迭代次数（默认 32）。首次启动包含模型加载，最多等待 180 秒，预览速度由推理耗时决定。
+也可以在原重建界面的“相机类型”中选择 RealSense D455，停止后点击“开始”生效。设备序号按 D455 序列号排序，从 0 开始。D455 需要 `pyrealsense2`。
 
-界面的“双目推理模式”可选择 `foundation_stereo` 或 `fast_foundation_stereo`。切换模式自动填入相应默认权重及迭代次数，也可继续修改。Fast 使用序列化权重，不要求旁边有 `cfg.yaml`，需要 CUDA；默认 8 次迭代：
+在“双目深度推理参数（D455）”中选择 **None（RealSense 原生深度）**，可直接使用设备的 Z16 深度和彩色流（1280×720，30 fps）。SDK 将深度对齐到彩色图，程序按设备深度单位转换为毫米，并按 RGB 去畸变映射做最近邻采样。原生模式保留设备投射器设置，不读取双目标定文件、不加载双目模型，也不使用权重路径和迭代次数。YOLO 前景分割仍可独立使用。若没有分割权重，可清空 YOLO 权重路径，直接重建完整场景。
+
+```bash
+python jiemian/realtime_reconstruction.py \
+  --camera-type realsense_d455 --stereo-method None --yolo-weights ""
+```
+
+若要保留前景分割，请将 `--yolo-weights` 指向分割模型，或在已有默认权重时省略该参数。Python 调用可传入 `stereo_method=None`。
+
+默认的 `foundation_stereo` 模式还需要 PyTorch、OmegaConf 等依赖，建议使用 CUDA GPU。默认权重是 `jiegouguang/weights/FoundationStereo/23-51-11/model_best_bp2.pth`，同目录必须有 `cfg.yaml`；可通过 `--checkpoint` 或界面指定，`--valid-iters` 设置迭代次数（默认 32）。首次启动包含模型加载，最多等待 180 秒，预览速度由推理耗时决定。
+
+两种双目推理模式为 `foundation_stereo` 和 `fast_foundation_stereo`。切换模式自动填入相应默认权重及迭代次数，也可继续修改。Fast 使用序列化权重，不要求旁边有 `cfg.yaml`，需要 CUDA；默认 8 次迭代：
 
 ```bash
 python jiemian/realtime_reconstruction.py \
@@ -48,7 +59,7 @@ python jiemian/realtime_reconstruction.py \
 
 Fast 默认权重为 `jiegouguang/weights/fast_FoundationStereo/23-36-37/model_best_bp2_serialize.pth`。两种模式共用双目标定、RGB 深度投影、YOLO、重建输出和耗时统计。盛相使用 SDK 深度，双目推理模式参数仅对 RealSense 生效。
 
-采集使用**单台 D455 内置左右红外相机和彩色相机**，IR 1/2 Y8 + color BGR8，固定 1280×720、30 fps，红外散斑投射默认关闭、可选开启，自动曝光。FoundationStereo 在校正后的左右红外图上估计深度；通过设备 IR→RGB 外参、左目校正旋转和 RGB 内参，将深度投影到去畸变后的 RGB 图像，使用 RGB 相机的 Z 深度（毫米），同一像素保留最近表面。重投影造成的孔洞保持为 0，不插值填充背景。不会使用 D455 硬件深度。
+双目推理模式使用**单台 D455 内置左右红外相机和彩色相机**，IR 1/2 Y8 + color BGR8，固定 1280×720、30 fps，红外散斑投射默认关闭、可选开启，自动曝光。FoundationStereo 在校正后的左右红外图上估计深度；通过设备 IR→RGB 外参、左目校正旋转和 RGB 内参，将深度投影到去畸变后的 RGB 图像，使用 RGB 相机的 Z 深度（毫米），同一像素保留最近表面。重投影造成的孔洞保持为 0，不插值填充背景。不会使用 D455 硬件深度。
 
 ArUco 在完整的去畸变 RGB 图上定位，重建与位姿统一使用 RGB 内参和坐标系。板布局和尺寸来自 `paths.aruco_board_yaml_path`；软件参数统一使用 `config/recon/shenxiang.yaml`，D455 不再使用独立的重建配置文件。D455 未指定 `--config` 时，界面默认的四码双板布局为 `config/aruco_board/main.yaml`（继承 `default.yaml`）：板 0 的码 ID 为 0–3，板 1 为 4–7，码边长 24 mm、相邻格中心距 32 mm，必须与实物一致。盛相专用曝光、增益、Binning 控件对 D455 不生效。
 
@@ -69,9 +80,9 @@ python jiemian/realtime_reconstruction.py \
   --yolo-imgsz 1280 --yolo-device 0
 ```
 
-RGB、前景 mask 和对齐深度均按 1280×720 保存，启动时读取 `biaoding/intrinsics_d455_720p_20260526.yml` 和 `biaoding/extrinsics_d455_720p_20260526.yml` 的双目标定。已移除采集分辨率选择及 `--resolution` 参数。增大 `--yolo-imgsz` 会增加推理显存占用与耗时。双目标定使用文件中的 `M1/D1/M2/D2/R/T`，`T` 从毫米转换为米后重新计算校正映射及基线；忽略文件中的占位 `R1/R2/P1/P2/Q`。RGB 标定及 IR→RGB 外参仍从设备读取，这两份文件不包含这些参数。设备必须支持 1280×720、30 fps 的 RGB 与双目流组合；不支持时 SDK 会报告启动失败。
+RGB、前景 mask 和对齐深度均按 1280×720 保存。仅双目推理模式启动时读取 `biaoding/intrinsics_d455_720p_20260526.yml` 和 `biaoding/extrinsics_d455_720p_20260526.yml` 的双目标定。已移除采集分辨率选择及 `--resolution` 参数。增大 `--yolo-imgsz` 会增加推理显存占用与耗时。双目标定使用文件中的 `M1/D1/M2/D2/R/T`，`T` 从毫米转换为米后重新计算校正映射及基线；忽略文件中的占位 `R1/R2/P1/P2/Q`。RGB 标定及 IR→RGB 外参仍从设备读取，这两份文件不包含这些参数。设备必须支持 1280×720、30 fps 的 RGB 与双目流组合；不支持时 SDK 会报告启动失败。
 
-也可在界面的“YOLO 前景分割”中指定权重。`--yolo-device 0` 使用首张 CUDA GPU，`cpu` 使用 CPU，留空自动选择。FoundationStereo 自动使用可用 CUDA。先在完整 RGB 上运行 YOLO，再计算双目深度并对齐 RGB，最后用 RGB 前景 mask 将背景深度置 0；双目输入保留完整图像。实时预览分别展示完整原图、分割前深度、分割后深度；单帧点云、融合及全局图优化使用前景深度。ArUco 图像不受前景 mask 影响。没有检测到目标时输出空 mask 和零深度，点击拍摄会提示，不保存背景点云。
+也可在界面的“YOLO 前景分割”中指定权重。`--yolo-device 0` 使用首张 CUDA GPU，`cpu` 使用 CPU，留空自动选择。FoundationStereo 自动使用可用 CUDA。启用分割时，在完整 RGB 上运行 YOLO，对齐后用前景 mask 将背景深度置 0。实时预览分别展示完整原图、分割前深度、分割后深度；单帧点云、融合及全局图优化使用前景深度。ArUco 图像不受前景 mask 影响。没有检测到目标时输出空 mask 和零深度，点击拍摄会提示，不保存背景点云。
 
 仓库已有三份可加载的分割权重，均为 `segment` 任务，类别为 `{0: huojian}`：
 
@@ -85,7 +96,7 @@ RGB、前景 mask 和对齐深度均按 1280×720 保存，启动时读取 `biao
 
 界面中的“ArUco 标定板类型”可选择四码双板（0–3 / 4–7，码边长 24 mm、中心距 32 mm）或十二码双板（0–11 / 12–23，码边长 27 mm、中心距 36 mm），适用于盛相和 D455。板型选择无需预先拍摄标定帧，在点击“开始”时直接加载对应布局。默认值来自启动配置，界面选择在停止后重新开始时覆盖配置中的板布局，实际使用的路径写入 `session.json`。切换会创建新会话，重新建立世界坐标系和板间标定，已有文件保留；无需更换启动配置。使用错误布局会把两块实物板合并到同一板号并产生错误位姿。
 
-每个 D455 会话保存以下输入（文件名为 `frame_XXXX`）：
+每个 D455 会话保存以下输入（文件名为 `frame_XXXX`）。原生模式跳过 `left_ir`、`right` 和 `stereo_depth_mm`，在 `session.json` 中记录 `depth_source=realsense_depth` 和每个深度单位对应的毫米数 `depth_scale_mm`。
 
 | 目录 / 文件 | 内容 |
 | --- | --- |
@@ -97,12 +108,12 @@ RGB、前景 mask 和对齐深度均按 1280×720 保存，启动时读取 `biao
 | `aligned_depth_mm/*.npy` | RGB 对齐、未做前景筛选的浮点毫米深度 |
 | `left_ir/*.png`、`right/*.png` | FoundationStereo 使用的校正后双目图 |
 | `stereo_depth_mm/*.npy` | 左红外坐标系的原始浮点毫米深度 |
-| `sdk_depth_mm/*.npy`、`sdk_mask/*.png` | 沿用旧目录名，保存范围过滤前的完整 RGB 对齐深度及结合前景的有效性掩码（0 有效、1 无效）；并非硬件深度 |
+| `sdk_depth_mm/*.npy`、`sdk_mask/*.png` | 沿用旧目录名，保存范围过滤前的完整 RGB 对齐深度及结合前景的有效性掩码（0 有效、1 无效） |
 | `intrinsics.yaml` | 去畸变 RGB 内参，供位姿及重建使用 |
 
-`session.json` 保存设备标定、IR→RGB 外参、双目校正旋转、基线、模型及分割参数。输出点云包含 RGB 颜色。除前景筛选外，拍摄、ArUco 位姿、累计融合及全局图优化操作与原流程相同。
+`session.json` 保存设备标定和分割参数，双目推理模式还记录 IR→RGB 外参、双目校正旋转、基线和模型参数。输出点云包含 RGB 颜色。除前景筛选外，拍摄、ArUco 位姿、累计融合及全局图优化操作与原流程相同。
 
-无相机验证双目模式、YOLO 掩码与预览：
+无相机验证原生深度、模式参数和前景掩码：
 
 ```bash
 python -m unittest discover -s tests -p test_live_stereo_modes.py -v
@@ -119,7 +130,7 @@ python -m unittest discover -s tests -p test_realtime_reconstruction.py -v
 
 按原命令启动 `realtime_reconstruction.py` 并选择 RealSense D455，终端会自动输出每帧的阶段耗时，单位为毫秒，按耗时从大到小排列：
 
-- `[RealSense frame N]`：等待相机帧、红外校正、RGB 校正、前景分割、FoundationStereo、毫米深度转换、深度投影到 RGB、mask 和数据打包。
+- `[RealSense frame N]`：原生模式使用 `align_native_depth` 记录 SDK 对齐和毫米转换耗时，跳过双目推理明细。双目推理模式记录等待相机帧、红外校正、RGB 校正、前景分割、FoundationStereo、毫米深度转换、深度投影到 RGB、mask 和数据打包。
 - `[foundation_stereo frame N]` / `[fast_foundation_stereo frame N]`：输入转换/上传/补边、`network_forward` 网络推理、裁边和数据下载、视差转深度、三维点生成（仅普通 FoundationStereo）。它是上一条双目推理阶段的内部细分，不能重复相加。
 - `[Receive frame N]`：队列取帧及反序列化、深度统计、重建输入准备。`delivery_age` 是从子进程处理完成到主进程取到帧的时间，包含排队及轮询等待，并非纯传输耗时。
 - `[Preview frame N]`：预览回调等待锁、接收和预览图生成。仅在取得新帧时打印；不包含 Gradio 返回后的编码、网络传输和浏览器渲染。

@@ -29,6 +29,16 @@ from jiemian.cameras.realsense_stereo_camera import STEREO_METHODS, default_chec
 from jiemian.processing.foreground import DEFAULT_YOLO
 
 
+def _stereo_settings(method, checkpoint=None, valid_iters=None):
+    # The dropdown and CLI use a string because Gradio treats None as no selection.
+    if method is None or method.lower() == 'none':
+        return dict(stereo_method=None, checkpoint=None, valid_iters=None)
+    default_path = default_checkpoint(method)
+    if valid_iters is None:
+        valid_iters = 8 if method == 'fast_foundation_stereo' else 32
+    return dict(stereo_method=method, checkpoint=str(checkpoint or default_path), valid_iters=int(valid_iters))
+
+
 def _project_path(value):
     path = Path(value)
     return path if path.is_absolute() else ROOT / path
@@ -210,7 +220,8 @@ def _realsense_worker(frame_queue, status_pipe, stop_event, settings):
             depth, left, mask, right, extra = camera.capture()
             sequence += 1
             print(f'[RealSense frame {sequence}] {timing_summary(extra["timings_ms"])}', flush=True)
-            print(f'[{settings["stereo_method"]} frame {sequence}] {timing_summary(extra["stereo_timings_ms"])}', flush=True)
+            if 'stereo_timings_ms' in extra:
+                print(f'[{settings["stereo_method"]} frame {sequence}] {timing_summary(extra["stereo_timings_ms"])}', flush=True)
             item = (sequence, depth, left, mask, right, extra)
             try:
                 frame_queue.put_nowait(item)
@@ -373,10 +384,7 @@ class LiveReconstruction:
         )
         if camera_type not in {'shengxiang', 'realsense_d455'}:
             raise ValueError('不支持的相机类型')
-        checkpoint = checkpoint or default_checkpoint(stereo_method)
-        valid_iters = valid_iters if valid_iters is not None else (8 if stereo_method == 'fast_foundation_stereo' else 32)
-        self.camera_settings.update(camera_type=camera_type, checkpoint=str(checkpoint),
-                                    valid_iters=int(valid_iters), stereo_method=stereo_method,
+        self.camera_settings.update(camera_type=camera_type, **_stereo_settings(stereo_method, checkpoint, valid_iters),
                                     aruco_board_yaml_path=self.config['paths']['aruco_board_yaml_path'])
         seg = self.config['segmentation']
         self.camera_settings['foreground'] = foreground_settings or dict(
@@ -553,11 +561,13 @@ class LiveReconstruction:
                 self.message = '相机正在运行；请先停止，再点击开始使新参数生效'
                 return self._status()
             self.stop()
-            self.camera_settings = {**self.camera_settings, **(settings or {})}
+            camera = {**self.camera_settings, **(settings or {})}
             self.software_settings = software_settings or self.software_settings
-            self.camera_settings['foreground']['enabled'] = True
-            default_checkpoint(self.camera_settings['stereo_method'])
-            detail = self._launch_camera(self.camera_settings)
+            camera.update(_stereo_settings(camera['stereo_method'], camera['checkpoint'], camera['valid_iters']))
+            native = camera['camera_type'] == 'realsense_d455' and camera['stereo_method'] is None
+            camera['foreground']['enabled'] = not native or bool(camera['foreground'].get('weights'))
+            self.camera_settings = camera
+            detail = self._launch_camera(camera)
 
             if self.camera_settings['camera_type'] == 'realsense_d455':
                 calibration = detail['calibration']
@@ -995,12 +1005,23 @@ def build_ui(controller):
         gr.Markdown('# 盛相 / RealSense D455 实时重建\n开始后预览相机；拍摄时记录一帧灰度、深度、mask、点云和 ArUco 位姿。')
         camera_type = gr.Dropdown(label='相机类型', choices=[('盛相相机', 'shengxiang'), ('RealSense D455', 'realsense_d455')], value=controller.camera_settings['camera_type'])
         with gr.Accordion('双目深度推理参数（D455）', open=False):
-            stereo_method = gr.Dropdown(label='双目推理模式', choices=list(STEREO_METHODS), value=controller.camera_settings['stereo_method'])
-            checkpoint = gr.Textbox(label='模型权重路径（FoundationStereo 需同目录 cfg.yaml；Fast 使用序列化权重）', value=controller.camera_settings['checkpoint'])
-            valid_iters = gr.Number(label='推理迭代次数', value=controller.camera_settings['valid_iters'], precision=0)
-            gr.Markdown('D455 固定使用 1280×720 左右红外流和彩色流，关闭投射器，自动曝光；下方盛相专用参数对 D455 不生效。模型加载最多等待 180 秒，预览速度取决于推理耗时。')
+            method = controller.camera_settings['stereo_method']
+            stereo_method = gr.Dropdown(label='双目推理模式', choices=[*STEREO_METHODS, ('None（RealSense 原生深度）', 'None')],
+                                        value=method or 'None')
+            checkpoint = gr.Textbox(label='模型权重路径（FoundationStereo 需同目录 cfg.yaml；Fast 使用序列化权重）',
+                                    value=controller.camera_settings['checkpoint'], interactive=method is not None)
+            valid_iters = gr.Number(label='推理迭代次数', value=controller.camera_settings['valid_iters'],
+                                    precision=0, interactive=method is not None)
+            gr.Markdown('D455 采集 1280×720 彩色图。None 直接使用相机深度并对齐到彩色图，其他模式关闭投射器并使用左右红外图推理。盛相专用参数对 D455 不生效。')
+
+        def change_stereo_method(method):
+            settings = _stereo_settings(method)
+            enabled = settings['stereo_method'] is not None
+            return (gr.update(value=settings['checkpoint'], interactive=enabled),
+                    gr.update(value=settings['valid_iters'], interactive=enabled))
+
         stereo_method.change(
-            lambda method: (default_checkpoint(method), 8 if method == 'fast_foundation_stereo' else 32),
+            change_stereo_method,
             inputs=stereo_method, outputs=[checkpoint, valid_iters], queue=False,
         )
         board_choices = [
@@ -1014,7 +1035,7 @@ def build_ui(controller):
         gr.Markdown('开始前选择与实物一致的板类型，点击“开始”即加载对应码 ID、布局和尺寸；选择板型无需预先拍摄标定帧。运行中更换板型，请先停止再开始，新会话重新建立世界坐标系，原会话文件保留。')
         fg = controller.camera_settings['foreground']
         with gr.Accordion('YOLO 前景分割（两种相机默认启用）', open=True):
-            yolo_weights = gr.Textbox(label='YOLO 分割权重路径', value=fg['weights'])
+            yolo_weights = gr.Textbox(label='YOLO 分割权重路径（D455 原生深度模式下留空可关闭分割）', value=fg['weights'])
             with gr.Row():
                 yolo_conf = gr.Number(label='YOLO 置信度', value=fg['conf'])
                 yolo_imgsz = gr.Number(label='YOLO 推理尺寸', value=fg['imgsz'], precision=0)
@@ -1106,14 +1127,13 @@ def build_ui(controller):
             weights, conf, imgsz, device = values[5:9]
             camera_values = values[9:9 + len(camera_inputs)]
             if selected_type == 'realsense_d455':
-                settings = dict(camera_type=selected_type, device_index=int(camera_values[0]),
-                                checkpoint=model_path, valid_iters=int(iterations))
-                if settings['device_index'] < 0 or settings['valid_iters'] < 1:
-                    raise ValueError('设备序号须 ≥ 0，推理迭代次数须 ≥ 1')
+                settings = dict(camera_type=selected_type, device_index=int(camera_values[0]))
+                if settings['device_index'] < 0:
+                    raise ValueError('设备序号须 ≥ 0')
             else:
                 settings = _camera_settings(*camera_values)
-                settings.update(camera_type=selected_type, checkpoint=model_path, valid_iters=int(iterations))
-            settings['stereo_method'] = method
+                settings['camera_type'] = selected_type
+            settings.update(stereo_method=method, checkpoint=model_path, valid_iters=iterations)
             settings['aruco_board_yaml_path'] = board_path
             settings['foreground'] = dict(enabled=True, weights=weights, conf=float(conf), imgsz=int(imgsz), device=device or None)
             software_settings = _software_settings(*values[9 + len(camera_inputs):])
@@ -1163,11 +1183,12 @@ def main():
     parser = argparse.ArgumentParser(description='Shengxiang / RealSense D455 live reconstruction UI')
     parser.add_argument('--config', default=None, help='软件配置，默认 config/recon/shenxiang.yaml；D455 双目标定读取 biaoding 中的 720p 文件')
     parser.add_argument('--camera-type', choices=['shengxiang', 'realsense_d455'], default='shengxiang')
-    parser.add_argument('--stereo-method', choices=STEREO_METHODS, default='foundation_stereo')
+    parser.add_argument('--stereo-method', type=str.lower, choices=(*STEREO_METHODS, 'none'), default='foundation_stereo',
+                        help='None 直接使用 D455 原生深度，跳过双目推理')
     parser.add_argument('--checkpoint', default=None, help='留空时按双目模式选择默认权重')
     parser.add_argument('--valid-iters', type=int, default=None, help='默认 FoundationStereo 32 次，Fast 8 次')
-    parser.add_argument('--yolo', action='store_true', help=argparse.SUPPRESS)  # Legacy flag; YOLO is always enabled.
-    parser.add_argument('--yolo-weights', default=None)
+    parser.add_argument('--yolo', action='store_true', help=argparse.SUPPRESS)  # Legacy flag.
+    parser.add_argument('--yolo-weights', default=None, help='D455 原生深度模式下传入空字符串可关闭分割')
     parser.add_argument('--yolo-conf', type=float, default=None)
     parser.add_argument('--yolo-imgsz', type=int, default=640, help='YOLO 推理尺寸，如 640 或 1280；不改变采集及保存分辨率')
     parser.add_argument('--yolo-device', default=None)

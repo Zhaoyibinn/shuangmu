@@ -1,4 +1,4 @@
-"""D455 infrared stereo capture, rectification and FoundationStereo depth."""
+"""D455 RGB-D capture with native depth or rectified infrared stereo inference."""
 from pathlib import Path
 import gc
 import sys
@@ -117,42 +117,28 @@ def configure_emitter(sensor, option, enabled):
 
 class RealSenseStereoCamera:
     def __init__(self, device_index=0, checkpoint=None, valid_iters=None, foreground_settings=None, stereo_method='foundation_stereo', inference_scale=1., emitter_enabled=False):
-        default_checkpoint(stereo_method)  # Validate before opening the device.
-        self.inference_scale = float(inference_scale)
-        if not 0 < self.inference_scale <= 1:
-            raise ValueError('双目推理缩放必须在 (0, 1] 内')
         self.stereo_method = stereo_method
+        self.pipeline = self.model = None
         width, height = CAPTURE_SIZE
-        self.pipeline = None
-        calibration, rotation, translation_m = load_stereo_calibration()
-        from jiemian.processing.foreground import ForegroundSegmenter
+        if stereo_method is not None:
+            default_checkpoint(stereo_method)  # Validate before opening the device.
+            self.inference_scale = float(inference_scale)
+            if not 0 < self.inference_scale <= 1:
+                raise ValueError('双目推理缩放必须在 (0, 1] 内')
+            calibration, rotation, translation_m = load_stereo_calibration()
         foreground_settings = foreground_settings or {}
-        self.segmenter = ForegroundSegmenter(**{
-            key: foreground_settings[key] for key in ('weights', 'conf', 'imgsz', 'device')
-            if key in foreground_settings})
-        self.valid_iters = int(valid_iters if valid_iters is not None else (8 if stereo_method == 'fast_foundation_stereo' else 32))
-        if self.valid_iters < 1:
-            raise ValueError('FoundationStereo 迭代次数必须 ≥ 1')
-        checkpoint = Path(checkpoint or default_checkpoint(stereo_method))
-        if not checkpoint.is_absolute():
-            checkpoint = ROOT / checkpoint
-        if not checkpoint.is_file():
-            raise FileNotFoundError(f'{stereo_method} 权重不存在：{checkpoint}')
-        if stereo_method == 'foundation_stereo' and not checkpoint.with_name('cfg.yaml').is_file():
-            raise FileNotFoundError(f'FoundationStereo 权重同目录缺少 cfg.yaml：{checkpoint}')
+        self.segmenter = None
+        if stereo_method is not None or foreground_settings.get('enabled', True):
+            from jiemian.processing.foreground import ForegroundSegmenter
+            self.segmenter = ForegroundSegmenter(**{
+                key: foreground_settings[key] for key in ('weights', 'conf', 'imgsz', 'device')
+                if key in foreground_settings})
         try:
             import pyrealsense2 as rs
         except ImportError as exc:
             raise RuntimeError('D455 需要在当前环境安装 pyrealsense2') from exc
-        # Load only in the child process, leaving the Shengxiang backend independent.
-        sys.path.insert(0, str(ROOT / 'jiegouguang'))
-        if stereo_method == 'fast_foundation_stereo':
-            from fast_FoundationStereo.fast_stereo_inference import FastStereoInference
-            self.model = FastStereoInference(str(checkpoint), valid_iters=self.valid_iters)
-        else:
-            from FoundationStereo.stereo_inference import StereoInference
-            self.model = StereoInference(str(checkpoint))
-            self.model.args.low_memory = True
+        if stereo_method is not None:
+            checkpoint = self._load_stereo_model(checkpoint, valid_iters)
         devices = [d for d in rs.context().query_devices()
                    if 'D455' in d.get_info(rs.camera_info.name)]
         devices.sort(key=lambda d: d.get_info(rs.camera_info.serial_number))
@@ -162,24 +148,19 @@ class RealSenseStereoCamera:
         serial = device.get_info(rs.camera_info.serial_number)
         config = rs.config()
         config.enable_device(serial)
-        for index in (1, 2):
-            config.enable_stream(rs.stream.infrared, index, width, height, rs.format.y8, 30)
+        if stereo_method is None:
+            config.enable_stream(rs.stream.depth, width, height, rs.format.z16, 30)
+        else:
+            for index in (1, 2):
+                config.enable_stream(rs.stream.infrared, index, width, height, rs.format.y8, 30)
         config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, 30)
         pipeline = rs.pipeline()
         try:
             profile = pipeline.start(config)
             self.pipeline = pipeline
             sensor = profile.get_device().first_depth_sensor()
-            emitter_state = configure_emitter(sensor, rs.option.emitter_enabled, emitter_enabled)
             if sensor.supports(rs.option.enable_auto_exposure):
                 sensor.set_option(rs.option.enable_auto_exposure, 1)
-            streams = [profile.get_stream(rs.stream.infrared, i).as_video_stream_profile() for i in (1, 2)]
-            for stream in streams:
-                intr = stream.get_intrinsics()
-                if (intr.width, intr.height) != CAPTURE_SIZE:
-                    raise ValueError('D455 标定文件要求 1280×720 红外流')
-            self.maps, self.matrix, self.baseline_m, self.rectification_rotation = stereo_geometry(
-                *calibration, rotation, translation_m, CAPTURE_SIZE, return_rotation=True)
             color_stream = profile.get_stream(rs.stream.color).as_video_stream_profile()
             color_intr = color_stream.get_intrinsics()
             self.rgb_k = np.array([[color_intr.fx, 0., color_intr.ppx],
@@ -196,47 +177,107 @@ class RealSenseStereoCamera:
                         self.rgb_k, self.rgb_size, cv2.CV_32FC1)
                 elif color_intr.model != rs.distortion.none:
                     raise RuntimeError(f'不支持此 RGB 畸变模型：{color_intr.model}')
+            self.detail = dict(
+                camera_type='realsense_d455', name=device.get_info(rs.camera_info.name),
+                serial_number=serial, requested_resolution='1280x720',
+                foreground=foreground_settings, depth_coordinate_system='undistorted_rgb',
+                rgb_source_distortion_coefficients=list(color_intr.coeffs),
+                rgb_source_distortion_model=str(color_intr.model),
+                rgb_calibration_source='device',
+                calibration=dict(camera_matrix=self.rgb_k.tolist(), dist_coeffs=[0.] * 5, image_size=list(self.rgb_size)))
+            if stereo_method is None:
+                # Keep the device's projector setting for hardware depth.
+                self.align = rs.align(rs.stream.color)
+                self.depth_scale_mm = float(sensor.get_depth_scale()) * 1000.
+                if not np.isfinite(self.depth_scale_mm) or self.depth_scale_mm <= 0:
+                    raise ValueError('D455 返回的深度单位无效')
+                self.detail.update(depth_source='realsense_depth', depth_scale_mm=self.depth_scale_mm,
+                                   capture='depth Z16 + color BGR8, 1280x720 @ 30 fps')
+                return
+
+            emitter_state = configure_emitter(sensor, rs.option.emitter_enabled, emitter_enabled)
+            streams = [profile.get_stream(rs.stream.infrared, i).as_video_stream_profile() for i in (1, 2)]
+            for stream in streams:
+                intr = stream.get_intrinsics()
+                if (intr.width, intr.height) != CAPTURE_SIZE:
+                    raise ValueError('D455 标定文件要求 1280×720 红外流')
+            self.maps, self.matrix, self.baseline_m, self.rectification_rotation = stereo_geometry(
+                *calibration, rotation, translation_m, CAPTURE_SIZE, return_rotation=True)
             rgb_extr = streams[0].get_extrinsics_to(color_stream)
             self.ir_to_rgb_rotation = np.asarray(rgb_extr.rotation).reshape(3, 3, order='F')
             self.ir_to_rgb_translation = np.asarray(rgb_extr.translation)
-            self.detail = dict(
-                camera_type='realsense_d455', name=device.get_info(rs.camera_info.name),
-                serial_number=serial, depth_source=stereo_method, checkpoint=str(checkpoint),
+            self.detail.update(
+                depth_source=stereo_method, checkpoint=str(checkpoint),
                 valid_iters=self.valid_iters, baseline_m=self.baseline_m,
                 inference_scale=self.inference_scale,
                 inference_size=[round(width * self.inference_scale), round(height * self.inference_scale)],
                 emitter_requested=bool(emitter_enabled), emitter_enabled=emitter_state,
                 capture=('infrared 1/2 Y8 + color BGR8, 1280x720 @ 30 fps, emitter '
                          + ('unsupported' if emitter_state is None else 'on' if emitter_state else 'off')),
-                requested_resolution='1280x720',
-                foreground=foreground_settings, depth_coordinate_system='undistorted_rgb',
                 stereo_camera_matrix=self.matrix.tolist(), rectification_rotation=self.rectification_rotation.tolist(),
                 ir_to_rgb_rotation=self.ir_to_rgb_rotation.tolist(),
                 ir_to_rgb_translation_m=self.ir_to_rgb_translation.tolist(),
-                rgb_source_distortion_coefficients=list(color_intr.coeffs),
-                rgb_source_distortion_model=str(color_intr.model),
                 source_intrinsics=[dict(matrix=k.tolist(), coefficients=d.tolist()) for k, d in calibration],
                 source_rotation=rotation.tolist(), source_translation_m=translation_m.tolist(),
                 stereo_calibration_source=dict(intrinsics=str(INTRINSICS_PATH), extrinsics=str(EXTRINSICS_PATH),
-                                               translation_file_unit='mm', rectification='recomputed from M1/D1/M2/D2/R/T'),
-                rgb_calibration_source='device',
-                calibration=dict(camera_matrix=self.rgb_k.tolist(), dist_coeffs=[0.] * 5, image_size=list(self.rgb_size)))
+                                               translation_file_unit='mm', rectification='recomputed from M1/D1/M2/D2/R/T'))
         except Exception:
             self.close()
             raise
 
-    def capture(self):
-        import torch
-        synchronize = (lambda: torch.cuda.synchronize(self.model.device)) if self.model.device.type == 'cuda' else None
-        timer = StageTimer(synchronize)
-        frames = self.pipeline.wait_for_frames(5000)
-        timer.mark('wait_for_frames')
+    def _load_stereo_model(self, checkpoint, valid_iters):
+        stereo_method = self.stereo_method
+        self.valid_iters = int(valid_iters if valid_iters is not None else (8 if stereo_method == 'fast_foundation_stereo' else 32))
+        if self.valid_iters < 1:
+            raise ValueError('FoundationStereo 迭代次数必须 ≥ 1')
+        checkpoint = Path(checkpoint or default_checkpoint(stereo_method))
+        if not checkpoint.is_absolute():
+            checkpoint = ROOT / checkpoint
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f'{stereo_method} 权重不存在：{checkpoint}')
+        if stereo_method == 'foundation_stereo' and not checkpoint.with_name('cfg.yaml').is_file():
+            raise FileNotFoundError(f'FoundationStereo 权重同目录缺少 cfg.yaml：{checkpoint}')
+        # Load only in the child process, leaving the Shengxiang backend independent.
+        sys.path.insert(0, str(ROOT / 'jiegouguang'))
+        if stereo_method == 'fast_foundation_stereo':
+            from fast_FoundationStereo.fast_stereo_inference import FastStereoInference
+            self.model = FastStereoInference(str(checkpoint), valid_iters=self.valid_iters)
+        else:
+            from FoundationStereo.stereo_inference import StereoInference
+            self.model = StereoInference(str(checkpoint))
+            self.model.args.low_memory = True
+        return checkpoint
+
+    def _infer_depth(self, frames, timer, extra):
         images = [frames.get_infrared_frame(i) for i in (1, 2)]
         if not all(images):
             raise RuntimeError('D455 未返回完整左右红外帧')
         left, right = [cv2.remap(np.asanyarray(f.get_data()), *maps, cv2.INTER_LINEAR)
                        for f, maps in zip(images, self.maps)]
         timer.mark('ir_rectify')
+        stereo_timings = {}
+        result = infer_scaled(self.model, left, right, self.matrix, self.baseline_m,
+                              self.inference_scale, valid_iters=self.valid_iters, timings=stereo_timings)
+        timer.mark(self.stereo_method)
+        stereo_depth, _ = depth_in_mm(result)
+        timer.mark('depth_to_mm')
+        from jiegouguang.color import project_depth_to_rgb
+        # Rectified left -> original left -> RGB. Depth is mm; SDK translation is m.
+        aligned = project_depth_to_rgb(stereo_depth, self.matrix,
+            self.ir_to_rgb_rotation @ self.rectification_rotation.T,
+            self.ir_to_rgb_translation * 1000., self.rgb_k, self.rgb_size)
+        timer.mark('project_depth_to_rgb')
+        extra.update(stereo_depth_mm=stereo_depth, left=left, stereo_timings_ms=stereo_timings)
+        return aligned, right
+
+    def capture(self):
+        synchronize = None
+        if self.model is not None and self.model.device.type == 'cuda':
+            import torch
+            synchronize = lambda: torch.cuda.synchronize(self.model.device)
+        timer = StageTimer(synchronize)
+        frames = self.pipeline.wait_for_frames(5000)
+        timer.mark('wait_for_frames')
         color = frames.get_color_frame()
         if not color:
             raise RuntimeError('D455 未返回 RGB 帧')
@@ -246,27 +287,26 @@ class RealSenseStereoCamera:
         timer.mark('rgb_copy_undistort')
         foreground = self.segmenter.segment(rgb) if self.segmenter is not None else np.ones(rgb.shape[:2], dtype=bool)
         timer.mark('foreground_segment')
-        stereo_timings = {}
-        result = infer_scaled(self.model, left, right, self.matrix, self.baseline_m,
-                              self.inference_scale, valid_iters=self.valid_iters, timings=stereo_timings)
-        timer.mark(self.stereo_method)
-        stereo_depth, _ = depth_in_mm(result)
-        timer.mark('depth_to_mm')
-        from jiegouguang.color import project_depth_to_rgb
+        extra = dict(rgb=rgb, foreground=foreground.astype(np.uint8) * 255)
+        if self.stereo_method is None:
+            depth_frame = self.align.process(frames).get_depth_frame()
+            if not depth_frame:
+                raise RuntimeError('D455 未返回对齐的深度帧')
+            aligned = np.asanyarray(depth_frame.get_data()).astype(np.float32) * self.depth_scale_mm
+            if self.rgb_maps is not None:
+                # SDK alignment targets the original RGB pixels. Preserve holes when undistorting.
+                aligned = cv2.remap(aligned, *self.rgb_maps, cv2.INTER_NEAREST)
+            right = None
+            timer.mark('align_native_depth')
+        else:
+            aligned, right = self._infer_depth(frames, timer, extra)
         from jiemian.processing.foreground import mask_depth
-        # Rectified left -> original left -> RGB. Depth is mm; SDK translation is m.
-        aligned = project_depth_to_rgb(stereo_depth, self.matrix,
-            self.ir_to_rgb_rotation @ self.rectification_rotation.T,
-            self.ir_to_rgb_translation * 1000., self.rgb_k, self.rgb_size)
-        timer.mark('project_depth_to_rgb')
         depth = mask_depth(aligned, foreground)
         mask = np.where(depth > 0, 0, 1).astype(np.uint8)
-        extra = dict(rgb=rgb, foreground=foreground.astype(np.uint8) * 255,
-                     aligned_depth_mm=aligned, stereo_depth_mm=stereo_depth, left=left)
+        extra['aligned_depth_mm'] = aligned
         gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         timer.mark('mask_pack')
         extra['timings_ms'] = timer.finish()
-        extra['stereo_timings_ms'] = stereo_timings
         extra['produced_at'] = perf_counter()
         return aligned, gray, mask, right, extra
 
@@ -279,6 +319,6 @@ class RealSenseStereoCamera:
             self.pipeline = None
             self.model = self.segmenter = None
             gc.collect()
-            import torch
-            if torch.cuda.is_available():
+            torch = sys.modules.get('torch')
+            if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
