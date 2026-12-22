@@ -1,0 +1,6 @@
+defaults: default.yaml
+
+global_registration:
+  ejrgf:
+    gmm_mean_local_num: 10000
+    local_sigma: 1000

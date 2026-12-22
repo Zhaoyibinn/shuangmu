@@ -1,8 +1,11 @@
-# Two independent 200 x 200 mm ArUco boards.
+# Two independent 200 x 200 mm ChArUco boards.
 # The centered 5 x 5 grid is 180 x 180 mm with a 36 mm pitch.
-# Dictionary: DICT_6X6_1000. Marker size: 27 mm.
 # Marker centers use the board center as origin: +X right, +Y up, Z = 0.
 aruco_length: 27.0
+charuco:
+  squares: [5, 5]  # columns, rows
+  square_length: 36.0  # mm
+  dictionary: DICT_6X6_1000
 boards:
   0:
     0: [-36.0, 72.0, 0.0]

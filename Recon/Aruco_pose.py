@@ -110,6 +110,15 @@ class Aruco_pose_Estimater(object):
 
     @classmethod
     def from_yaml(cls, yaml_path, aruco_length, aruco_dict=cv2.aruco.DICT_6X6_1000, board_marker_layouts=None, board_yaml_path=None):
+        camera_matrix, dist_coeffs, image_size = cls.load_camera_calibration(yaml_path)
+        if board_yaml_path is not None:
+            board_aruco_length, board_marker_layouts = cls.load_board_config(board_yaml_path)
+            if board_aruco_length is not None:
+                aruco_length = board_aruco_length
+        return cls(camera_matrix, dist_coeffs, aruco_length, image_size=image_size, aruco_dict=aruco_dict, board_marker_layouts=board_marker_layouts)
+
+    @staticmethod
+    def load_camera_calibration(yaml_path):
         with open(yaml_path, 'r', encoding='utf-8') as file:
             is_opencv_yaml = file.readline().startswith('%YAML:')
 
@@ -152,11 +161,7 @@ class Aruco_pose_Estimater(object):
             raise ValueError(
                 'distortion_coefficients must contain 4, 5, 8, 12, or 14 values'
             )
-        if board_yaml_path is not None:
-            board_aruco_length, board_marker_layouts = cls.load_board_config(board_yaml_path)
-            if board_aruco_length is not None:
-                aruco_length = board_aruco_length
-        return cls(camera_matrix, dist_coeffs, aruco_length, image_size=image_size, aruco_dict=aruco_dict, board_marker_layouts=board_marker_layouts)
+        return camera_matrix, dist_coeffs, image_size
 
     def choose_marker(self, corners, ids):
         if ids is None or len(ids) == 0:

@@ -1,4 +1,4 @@
-"""Gray-only, fixed-camera tracking of independently moving ArUco boards."""
+"""Gray-only, fixed-camera tracking of independently moving calibration boards."""
 import argparse
 from datetime import datetime
 import json
@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from Recon.Aruco_pose import Aruco_pose_Estimater
+from Recon.Charuco_pose import CharucoPoseEstimator
 from Recon.config_loader import load_config
 
 
@@ -149,6 +150,9 @@ class BoardTracker:
                     'rotation_euler_xyz_deg': rotation_euler_xyz_deg(relative[:3, :3]),
                     'rotation_angle_deg': float(np.degrees(np.linalg.norm(rotation_vector))),
                 }
+                if 'charuco_ids' in pose:
+                    cv2.aruco.drawDetectedCornersCharuco(visual, pose['image_points'].reshape(-1, 1, 2),
+                                                         pose['charuco_ids'], (255, 255, 0))
                 cv2.drawFrameAxes(visual, estimator.camera_matrix, estimator.dist_coeffs,
                                   pose['rvec_obj_to_cam'], pose['tvec_obj_to_cam'], estimator.aruco_length * 2)
                 location = tuple(np.rint(pose['image_points'].mean(axis=0)).astype(int))
@@ -265,10 +269,11 @@ class PoseController:
                         raise ValueError('灰度曝光须在 0.1–100，增益须在 0–5')
                 self._stop_camera()
                 paths = self.config['paths']
+                board_config = project_path(paths['aruco_board_yaml_path'])
+                fallback_length = self.config['reconstruction']['aruco_length']
                 if camera_type == 'shenxiang':
-                    estimator = Aruco_pose_Estimater.from_yaml(str(project_path(paths['int_yaml_path'])),
-                        self.config['reconstruction']['aruco_length'],
-                        board_yaml_path=str(project_path(paths['aruco_board_yaml_path'])))
+                    calibration = Aruco_pose_Estimater.load_camera_calibration(str(project_path(paths['int_yaml_path'])))
+                    estimator = CharucoPoseEstimator.from_board_config(*calibration, board_config, fallback_length)
                     # Build a workspace-local adapter, leaving the installed SDK unchanged.
                     import importlib.util
                     if importlib.util.find_spec('jiemian.cameras._gray_camera') is None:
@@ -283,11 +288,9 @@ class PoseController:
                     raise RuntimeError(str(detail))
                 if camera_type == 'realsense_d455':
                     calibration = detail['calibration']
-                    length, layouts = Aruco_pose_Estimater.load_board_config(str(project_path(paths['aruco_board_yaml_path'])))
-                    estimator = Aruco_pose_Estimater(
-                        calibration['camera_matrix'], calibration['dist_coeffs'],
-                        length if length is not None else self.config['reconstruction']['aruco_length'],
-                        image_size=tuple(calibration['image_size']), board_marker_layouts=layouts)
+                    estimator = CharucoPoseEstimator.from_board_config(
+                        calibration['camera_matrix'], calibration['dist_coeffs'], tuple(calibration['image_size']),
+                        board_config, fallback_length)
                 self.tracker = BoardTracker(estimator)
                 self.records = []
                 self.preview = None
@@ -516,8 +519,8 @@ def build_ui(controller):
             head=f'<script src="/gradio_api/file={quote(str(plotly_asset.resolve()))}"></script>',
             js_on_load=plot_script, elem_id=elem_id)
 
-    with gr.Blocks(title='ArUco 实时位姿估计') as ui:
-        gr.Markdown('## ArUco 实时位姿估计\n固定相机、移动板子；纯灰度、全分辨率。每块板独立以首次有效观测为起点。平移单位 mm，各轴欧拉角和总体旋转角单位 °。')
+    with gr.Blocks(title='标定板实时位姿估计') as ui:
+        gr.Markdown('## 标定板实时位姿估计\n固定相机、移动板子；纯灰度、全分辨率。每块板独立以首次有效观测为起点。平移单位 mm，各轴欧拉角和总体旋转角单位 °。')
         with gr.Row():
             camera_type = gr.Dropdown(label='相机类型', choices=[('盛相相机', 'shenxiang'), ('RealSense D455', 'realsense_d455')], value='shenxiang')
             device = gr.Number(label='设备序号', value=0, precision=0)
